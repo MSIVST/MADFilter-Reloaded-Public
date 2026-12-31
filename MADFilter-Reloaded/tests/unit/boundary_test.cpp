@@ -884,6 +884,93 @@ static void test_review_regressions() {
     if (written == sizeof(replacement) && bb.available() == data.size() / 2 + written &&
         bb.read_ptr()[0] == 0x5a && bb.read_ptr()[data.size() / 2] == 0) OK();
     else FAIL("refill did not preserve unread bytes");
+
+    TEST("bounded buffer zeroes guard zone after partial write and compact");
+    bb.reset();
+    std::vector<uint8_t> pattern(64, 0x5a);
+    bb.write(pattern.data(), pattern.size());
+    bool guard_zero = true;
+    for (size_t i = 0; i < madfilter::MAD_GUARD_BYTES; ++i) {
+        if (bb.read_ptr()[bb.available() + i] != 0) guard_zero = false;
+    }
+    bb.consume(32);
+    bb.compact();
+    for (size_t i = 0; i < madfilter::MAD_GUARD_BYTES; ++i) {
+        if (bb.read_ptr()[bb.available() + i] != 0) guard_zero = false;
+    }
+    if (guard_zero) OK(); else FAIL("guard bytes after data were not zeroed");
+
+    TEST("false sync inside opening frame payload does not drop frame 0");
+    {
+        std::vector<uint8_t> stream;
+        make_frame(&stream, 4, 3, 2, 8, 0); // 4 x 417-byte MPEG-1 Layer II
+        // Plant a valid 72-byte MPEG-2.5 Layer III 8kbps/8kHz header inside
+        // frame 0 at offset 228 so 228 + 72 = 300 lands on a 100-byte boundary.
+        stream[228] = 0xFF;
+        stream[229] = 0xE3;
+        stream[230] = 0x18;
+        stream[231] = 0x00;
+
+        const bool scanner_waits =
+            madfilter::mpeg_find_frame(stream.data(), 300) == SIZE_MAX;
+
+        bool chunks_ok = true;
+        for (size_t chunk : {size_t(100), size_t(1)}) {
+            auto d = std::make_unique<madfilter::MadDecoder>();
+            madfilter::maddec_init(d.get());
+            d->initial_preroll_frames = 0;
+            std::vector<int16_t> pcm(8 * 2304);
+            size_t offset = 0, total = 0;
+            for (size_t calls = 0; calls < 4096; ++calls) {
+                const size_t len = (std::min)(chunk, stream.size() - offset);
+                const uint8_t empty = 0;
+                size_t c = 0, w = 0;
+                const int rc = madfilter::maddec_decode(
+                    d.get(), len ? (stream.data() + offset) : &empty, len,
+                    pcm.data(), pcm.size() * sizeof(int16_t),
+                    &c, &w, nullptr);
+                if (rc == -1) { chunks_ok = false; break; }
+                offset += c;
+                total += w;
+                if (len == 0 && w == 0) break;
+            }
+            if (offset != stream.size() || total != 4u * 4608u) {
+                chunks_ok = false;
+            }
+            madfilter::maddec_finish(d.get());
+        }
+        if (scanner_waits && chunks_ok) OK();
+        else FAIL("tentative false sync destroyed opening frame");
+    }
+
+    TEST("confirmed later pair beats earlier tentative false sync");
+    {
+        std::vector<uint8_t> real_frames;
+        make_frame(&real_frames, 2, 3, 2, 8, 0); // 2 x 417 = 834 bytes
+        // Buffer length 1044 with a tentative 1044-byte MPEG-1 L3 320k header
+        // at offset 0 and a confirmed pair of real frames starting at offset 50.
+        std::vector<uint8_t> buf(1044, 0);
+        make_header(buf.data(), 3, 1, 14, 0, 0); // length 1044
+        std::memcpy(buf.data() + 50, real_frames.data(), real_frames.size());
+        if (madfilter::mpeg_find_frame(buf.data(), buf.size()) == 50) OK();
+        else FAIL("tentative header beat confirmed two-frame sync");
+    }
+
+    TEST("soft reset clears Layer III bit reservoir metadata");
+    {
+        auto d = std::make_unique<madfilter::MadDecoder>();
+        madfilter::maddec_init(d.get());
+        d->stream.md_len = 256;
+        d->stream.freerate = 128000;
+        d->stream.skiplen = 32;
+        madfilter::maddec_soft_reset(d.get());
+        const bool cleared =
+            d->stream.md_len == 0 &&
+            d->stream.freerate == 0 &&
+            d->stream.skiplen == 0;
+        madfilter::maddec_finish(d.get());
+        if (cleared) OK(); else FAIL("stale libmad stream state survived soft reset");
+    }
 }
 
 int main() {

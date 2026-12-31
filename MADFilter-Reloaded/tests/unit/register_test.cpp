@@ -51,5 +51,50 @@ int main() {
         std::fprintf(stderr, "failed unregistration returned success\n");
         return 1;
     }
+
+    // Working-directory resolution supports both slash styles and bare names.
+    WCHAR dir[MAX_PATH] = {};
+    if (!resolve_working_directory(L"C:\\Games\\Fallout 3\\Fallout3.exe", dir, _countof(dir)) ||
+        wcscmp(dir, L"C:\\Games\\Fallout 3\\") != 0) {
+        std::fprintf(stderr, "backslash working directory failed\n");
+        return 1;
+    }
+    if (!resolve_working_directory(L"C:/Games/Fallout 3/Fallout3.exe", dir, _countof(dir)) ||
+        wcscmp(dir, L"C:/Games/Fallout 3/") != 0) {
+        std::fprintf(stderr, "forward-slash working directory failed\n");
+        return 1;
+    }
+    if (!resolve_working_directory(L"Fallout3.exe", dir, _countof(dir)) ||
+        dir[0] != L'\0') {
+        std::fprintf(stderr, "bare executable working directory failed\n");
+        return 1;
+    }
+    WCHAR tiny_dir[8] = {};
+    if (resolve_working_directory(L"C:\\Games\\Fallout 3\\Fallout3.exe", tiny_dir, _countof(tiny_dir))) {
+        std::fprintf(stderr, "overflowing working directory was accepted\n");
+        return 1;
+    }
+
+    // DirectShow FilterData merit parsing.
+    const uint8_t normal_blob[8] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00 };
+    const uint8_t fo3_blob[8]    = { 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x80, 0x00 };
+    const uint8_t bad_ver[8]     = { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00 };
+    DWORD merit = 0;
+    if (!parse_filter_merit(normal_blob, sizeof(normal_blob), &merit) ||
+        merit != MERIT_NORMAL) {
+        std::fprintf(stderr, "normal FilterData merit parse failed\n");
+        return 1;
+    }
+    if (!parse_filter_merit(fo3_blob, sizeof(fo3_blob), &merit) ||
+        merit != (MERIT_PREFERRED + 1)) {
+        std::fprintf(stderr, "fallout3 FilterData merit parse failed\n");
+        return 1;
+    }
+    if (parse_filter_merit(bad_ver, sizeof(bad_ver), &merit) ||
+        parse_filter_merit(normal_blob, 7, &merit)) {
+        std::fprintf(stderr, "invalid FilterData blob was accepted\n");
+        return 1;
+    }
+
     return 0;
 }

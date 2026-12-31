@@ -305,6 +305,8 @@ public:
         , time_valid(false)
         , time_start(0)
         , time_end(0)
+        , receive_hr(S_OK)
+        , stop_after_samples(0)
     {
     }
 
@@ -316,11 +318,15 @@ public:
         return index == 0 ? &m_pin : nullptr;
     }
 
-    void Capture(IMediaSample* sample) {
+    HRESULT Capture(IMediaSample* sample) {
         ++sample_count;
         pcm_bytes += sample->GetActualDataLength();
         discontinuous = sample->IsDiscontinuity() == S_OK;
         time_valid = sample->GetTime(&time_start, &time_end) == S_OK;
+        if (stop_after_samples > 0 && sample_count >= stop_after_samples) {
+            return receive_hr;
+        }
+        return S_OK;
     }
 
 private:
@@ -335,6 +341,8 @@ public:
     bool time_valid;
     REFERENCE_TIME time_start;
     REFERENCE_TIME time_end;
+    HRESULT receive_hr;
+    int stop_after_samples;
 };
 
 CapturingInputPin::CapturingInputPin(
@@ -348,7 +356,7 @@ CapturingInputPin::CapturingInputPin(
 STDMETHODIMP CapturingInputPin::Receive(IMediaSample* sample) {
     HRESULT hr = CBaseInputPin::Receive(sample);
     if (SUCCEEDED(hr)) {
-        m_sink->Capture(sample);
+        hr = m_sink->Capture(sample);
     }
     return hr;
 }
@@ -394,6 +402,20 @@ int run_buffer_size_test(CMADFilterReloaded* filter) {
             stderr,
             "output buffer floor not requested: hr=0x%08lX size=%ld\n",
             hr, props.cbBuffer);
+        return 1;
+    }
+
+    // Preserve larger downstream buffer count and alignment requirements.
+    props.cBuffers = 4;
+    props.cbBuffer = 4608;
+    props.cbAlign = 4;
+    props.cbPrefix = 0;
+    hr = filter->DecideBufferSize(&allocator, &props);
+    if (hr != S_OK || props.cBuffers != 4 || props.cbAlign != 4) {
+        std::fprintf(
+            stderr,
+            "downstream allocator properties clobbered: hr=0x%08lX c=%ld a=%ld\n",
+            hr, props.cBuffers, props.cbAlign);
         return 1;
     }
     return 0;
@@ -1126,6 +1148,270 @@ int run_format_rejection_tests() {
     return run_eof_format_rejection_test();
 }
 
+int run_new_bug_regressions() {
+    HRESULT hr = S_OK;
+
+    // 1. Large low-bitrate chunks via Receive() must drain carry instead of
+    //    overflowing INPUT_CARRY_CAPACITY (256 KiB).
+    {
+        FilterOwner<CMADFilterReloaded> filter(static_cast<CMADFilterReloaded*>(
+            CMADFilterReloaded::CreateInstance(nullptr, &hr)));
+        FilterOwner<TestSource> source(new TestSource(&hr));
+        FilterOwner<CapturingSink> sink(new CapturingSink(&hr));
+        auto* src_pin = source->GetPin(0);
+        auto* in_pin = filter->GetPin(0);
+        auto* out_pin = filter->GetPin(1);
+        auto* sink_pin = sink->GetPin(0);
+        CMediaType mpeg8k = make_mpeg_audio_type(1, 8000);
+        CMediaType pcm8k = make_pcm_type(1, 8000);
+        hr = src_pin->Connect(in_pin, &mpeg8k);
+        if (SUCCEEDED(hr)) hr = out_pin->Connect(sink_pin, &pcm8k);
+        if (SUCCEEDED(hr)) hr = sink->Run(0);
+        if (SUCCEEDED(hr)) hr = filter->Run(0);
+        if (SUCCEEDED(hr)) hr = source->Run(0);
+        if (FAILED(hr)) {
+            std::fprintf(stderr, "low-bitrate Receive setup failed: 0x%08lX\n", hr);
+            return 1;
+        }
+
+        // MPEG-2.5 Layer II, 8 kbps, 8 kHz mono -> 144 bytes/frame, 1152 samples/frame.
+        constexpr size_t kLowFrameBytes = 144;
+        constexpr size_t kFramesPerSample = 333; // ~48 KiB compressed/sample
+        constexpr size_t kSamples = 10;          // ~480 KiB total (> 256 KiB carry)
+        std::vector<uint8_t> chunk(kFramesPerSample * kLowFrameBytes, 0);
+        for (size_t f = 0; f < kFramesPerSample; ++f) {
+            uint8_t* frame = chunk.data() + f * kLowFrameBytes;
+            frame[0] = 0xFF;
+            frame[1] = 0xE5; // MPEG-2.5 Layer II, no CRC
+            frame[2] = 0x18; // 8 kbps, 8000 Hz
+            frame[3] = 0xC0; // mono
+        }
+
+        CMemAllocator alloc(NAME("lowrate alloc"), nullptr, &hr);
+        CMediaSample sample(
+            NAME("lowrate sample"), &alloc, &hr,
+            chunk.data(), static_cast<LONG>(chunk.size()));
+        filter->NewSegment(0, 600 * kReferenceTimePerSecond, 1.0);
+        for (size_t s = 0; s < kSamples; ++s) {
+            hr = filter->Receive(&sample);
+            if (hr != S_OK) {
+                std::fprintf(stderr, "low-bitrate Receive %zu failed: 0x%08lX\n", s, hr);
+                source->Stop(); filter->Stop(); sink->Stop();
+                out_pin->Disconnect(); sink_pin->Disconnect();
+                src_pin->Disconnect(); in_pin->Disconnect();
+                return 1;
+            }
+        }
+        hr = filter->EndOfStream();
+        source->Stop(); filter->Stop(); sink->Stop();
+        out_pin->Disconnect(); sink_pin->Disconnect();
+        src_pin->Disconnect(); in_pin->Disconnect();
+
+        const LONG expected_pcm = static_cast<LONG>(
+            (kSamples * kFramesPerSample - kDiscardedPrerollFrames) *
+            1152 * sizeof(int16_t));
+        if (FAILED(hr) || !sink->eos_received || sink->pcm_bytes != expected_pcm) {
+            std::fprintf(
+                stderr,
+                "low-bitrate Receive mismatch: hr=0x%08lX pcm=%ld expected=%ld\n",
+                hr, sink->pcm_bytes, expected_pcm);
+            return 1;
+        }
+    }
+
+    // 2. Receive() must stop and propagate S_FALSE from downstream Deliver().
+    {
+        FilterOwner<CMADFilterReloaded> filter(static_cast<CMADFilterReloaded*>(
+            CMADFilterReloaded::CreateInstance(nullptr, &hr)));
+        FilterOwner<TestSource> source(new TestSource(&hr));
+        FilterOwner<CapturingSink> sink(new CapturingSink(&hr));
+        auto* src_pin = source->GetPin(0);
+        auto* in_pin = filter->GetPin(0);
+        auto* out_pin = filter->GetPin(1);
+        auto* sink_pin = sink->GetPin(0);
+        hr = src_pin->Connect(in_pin, &source->OutputPin()->MediaType());
+        CMediaType pcm44 = make_pcm_type(2, 44100);
+        if (SUCCEEDED(hr)) hr = out_pin->Connect(sink_pin, &pcm44);
+        if (SUCCEEDED(hr)) hr = sink->Run(0);
+        if (SUCCEEDED(hr)) hr = filter->Run(0);
+        if (SUCCEEDED(hr)) hr = source->Run(0);
+        if (FAILED(hr)) return 1;
+
+        sink->receive_hr = S_FALSE;
+        sink->stop_after_samples = 1;
+        auto big_input = make_silent_layer2_frames(200); // forces carry + extra outputs
+        CMemAllocator alloc(NAME("sfalse alloc"), nullptr, &hr);
+        CMediaSample sample(
+            NAME("sfalse sample"), &alloc, &hr,
+            big_input.data(), static_cast<LONG>(big_input.size()));
+        filter->NewSegment(0, 10 * kReferenceTimePerSecond, 1.0);
+        hr = filter->Receive(&sample);
+        source->Stop(); filter->Stop(); sink->Stop();
+        out_pin->Disconnect(); sink_pin->Disconnect();
+        src_pin->Disconnect(); in_pin->Disconnect();
+
+        if (hr != S_FALSE || sink->sample_count != 1) {
+            std::fprintf(
+                stderr, "Receive did not stop on S_FALSE: hr=0x%08lX samples=%d\n",
+                hr, sink->sample_count);
+            return 1;
+        }
+    }
+
+    // 3. Stop() and seek-to-EOF must not leak stale buffered audio into EOS
+    //    or into a post-Stop() Transform() without NewSegment().
+    {
+        FilterOwner<CMADFilterReloaded> filter(static_cast<CMADFilterReloaded*>(
+            CMADFilterReloaded::CreateInstance(nullptr, &hr)));
+        FilterOwner<TestSource> source(new TestSource(&hr));
+        FilterOwner<CapturingSink> sink(new CapturingSink(&hr));
+        auto* src_pin = source->GetPin(0);
+        auto* in_pin = filter->GetPin(0);
+        auto* out_pin = filter->GetPin(1);
+        auto* sink_pin = sink->GetPin(0);
+        hr = src_pin->Connect(in_pin, &source->OutputPin()->MediaType());
+        CMediaType pcm44 = make_pcm_type(2, 44100);
+        if (SUCCEEDED(hr)) hr = out_pin->Connect(sink_pin, &pcm44);
+        if (SUCCEEDED(hr)) hr = sink->Run(0);
+        if (SUCCEEDED(hr)) hr = filter->Run(0);
+        if (SUCCEEDED(hr)) hr = source->Run(0);
+        if (FAILED(hr)) return 1;
+
+        auto frames = make_silent_layer2_frames(10);
+        CMemAllocator alloc(NAME("eos reset alloc"), nullptr, &hr);
+        CMediaSample sample(
+            NAME("eos reset sample"), &alloc, &hr,
+            frames.data(), static_cast<LONG>(frames.size()));
+
+        // Buffer tail frame, then seek directly to EOF -> 0 stale EOS samples.
+        filter->NewSegment(0, 10 * kReferenceTimePerSecond, 1.0);
+        hr = filter->Receive(&sample);
+        if (hr != S_OK) return 1;
+        const int before_seek_samples = sink->sample_count;
+        filter->BeginFlush();
+        filter->EndFlush();
+        filter->NewSegment(5 * kReferenceTimePerSecond, 10 * kReferenceTimePerSecond, 1.0);
+        hr = filter->EndOfStream();
+        if (hr != S_OK || sink->sample_count != before_seek_samples) {
+            std::fprintf(stderr, "seek-to-EOF emitted stale pre-seek audio\n");
+            return 1;
+        }
+
+        // Buffer tail frame, Stop(), restart without NewSegment -> 0 stale EOS samples.
+        filter->NewSegment(0, 10 * kReferenceTimePerSecond, 1.0);
+        hr = filter->Receive(&sample);
+        if (hr != S_OK) return 1;
+        const int before_stop_samples = sink->sample_count;
+        filter->Stop();
+        filter->Run(0);
+        hr = filter->EndOfStream();
+        source->Stop(); filter->Stop(); sink->Stop();
+        out_pin->Disconnect(); sink_pin->Disconnect();
+        src_pin->Disconnect(); in_pin->Disconnect();
+        if (hr != S_OK || sink->sample_count != before_stop_samples) {
+            std::fprintf(stderr, "Stop() followed by EOS emitted stale audio\n");
+            return 1;
+        }
+
+        // BreakConnect cleared stale format so full rate matrix is offered again.
+        CMediaType second_type;
+        if (filter->GetMediaType(1, &second_type) != S_OK) {
+            std::fprintf(stderr, "BreakConnect did not clear stale output format\n");
+            return 1;
+        }
+    }
+
+    // 4. Diagnostic baseline must not re-report old errors after a reset.
+    {
+        FilterOwner<CMADFilterReloaded> filter(static_cast<CMADFilterReloaded*>(
+            CMADFilterReloaded::CreateInstance(nullptr, &hr)));
+        CMediaType in_type = make_mpeg_audio_type(2, 44100);
+        CMediaType out_type = make_pcm_type(2, 44100);
+        filter->SetMediaType(PINDIR_INPUT, &in_type);
+        filter->SetMediaType(PINDIR_OUTPUT, &out_type);
+
+        auto damaged = make_silent_layer2_frames(12);
+        damaged[8 * kFrameBytes + 1] = 0xFC; // CRC error on frame 8
+        std::vector<uint8_t> out_buf(16 * kPcmBytesPerFrame);
+        CMemAllocator alloc(NAME("diag alloc"), nullptr, &hr);
+        CMediaSample in_sample(
+            NAME("diag in"), &alloc, &hr,
+            damaged.data(), static_cast<LONG>(damaged.size()));
+        CMediaSample out_sample(
+            NAME("diag out"), &alloc, &hr,
+            out_buf.data(), static_cast<LONG>(out_buf.size()));
+
+        filter->NewSegment(0, 10 * kReferenceTimePerSecond, 1.0);
+        hr = filter->Transform(&in_sample, &out_sample);
+        if (hr != S_OK || !has_diag(filter.operator->(), madfilter::DIAG_DECODE_ERROR)) {
+            std::fprintf(stderr, "expected initial CRC decode error in diagnostics\n");
+            return 1;
+        }
+
+        // Reset and feed clean audio: no phantom error/concealment events allowed.
+        filter->BeginFlush();
+        filter->EndFlush();
+        filter->NewSegment(5 * kReferenceTimePerSecond, 10 * kReferenceTimePerSecond, 1.0);
+        const size_t diag_start = filter->DiagnosticCount();
+        auto clean = make_silent_layer2_frames(12);
+        in_sample.SetPointer(clean.data(), static_cast<LONG>(clean.size()));
+        in_sample.SetActualDataLength(static_cast<LONG>(clean.size()));
+        out_sample.SetActualDataLength(0);
+        hr = filter->Transform(&in_sample, &out_sample);
+        if (hr != S_OK) return 1;
+        for (size_t i = diag_start; i < filter->DiagnosticCount(); ++i) {
+            const uint32_t code = filter->DiagnosticAt(i).code;
+            if (code == madfilter::DIAG_DECODE_ERROR ||
+                code == madfilter::DIAG_CONCEAL) {
+                std::fprintf(stderr, "phantom error/concealment logged after reset\n");
+                return 1;
+            }
+        }
+    }
+
+    // 5. Concurrent BeginFlush() while Transform() is running must be race-free.
+    {
+        FilterOwner<CMADFilterReloaded> filter(static_cast<CMADFilterReloaded*>(
+            CMADFilterReloaded::CreateInstance(nullptr, &hr)));
+        struct FlushContext {
+            CMADFilterReloaded* filter;
+            volatile LONG stop;
+        } ctx = { filter.operator->(), 0 };
+
+        auto thread_proc = [](LPVOID param) -> DWORD {
+            auto* c = static_cast<FlushContext*>(param);
+            while (InterlockedCompareExchange(&c->stop, 0, 0) == 0) {
+                c->filter->BeginFlush();
+            }
+            return 0;
+        };
+        HANDLE thread = CreateThread(nullptr, 0, thread_proc, &ctx, 0, nullptr);
+        if (!thread) return 1;
+
+        auto clean = make_silent_layer2_frames(10);
+        std::vector<uint8_t> out_buf(12 * kPcmBytesPerFrame);
+        CMemAllocator alloc(NAME("race alloc"), nullptr, &hr);
+        CMediaSample in_sample(
+            NAME("race in"), &alloc, &hr,
+            clean.data(), static_cast<LONG>(clean.size()));
+        CMediaSample out_sample(
+            NAME("race out"), &alloc, &hr,
+            out_buf.data(), static_cast<LONG>(out_buf.size()));
+        for (int i = 0; i < 64; ++i) {
+            filter->Transform(&in_sample, &out_sample);
+        }
+        InterlockedExchange(&ctx.stop, 1);
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+        if (filter->DiagnosticCount() == 0) {
+            std::fprintf(stderr, "concurrent BeginFlush lost diagnostics\n");
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 int main() {
     SetEnvironmentVariableW(L"MADFILTER_BSAUDIO", nullptr);
     SetEnvironmentVariableW(L"MADFILTER_NO_TIMESTAMPS", nullptr);
@@ -1147,6 +1433,7 @@ int main() {
     CMADFilterReloaded* filter =
         static_cast<CMADFilterReloaded*>(unknown);
     int result = run_format_rejection_tests();
+    if (result == 0) result = run_new_bug_regressions();
     if (result == 0) result = run_format_tests(filter);
     if (result == 0) {
         result = run_buffer_size_test(filter);

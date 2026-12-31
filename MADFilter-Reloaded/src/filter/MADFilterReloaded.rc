@@ -1,8 +1,8 @@
 #include <windows.h>
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 2,1,0,0
-PRODUCTVERSION 2,1,0,0
+FILEVERSION 2,1,1,0
+PRODUCTVERSION 2,1,1,0
 FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
 FILEFLAGS 0x1L
@@ -19,12 +19,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "MADFilter Reloaded Project"
             VALUE "FileDescription", "MADFilter Reloaded DirectShow MPEG Audio Decoder"
-            VALUE "FileVersion", "2.1.0.0"
+            VALUE "FileVersion", "2.1.1.0"
             VALUE "InternalName", "MADFilterReloaded"
             VALUE "LegalCopyright", "GPLv2; libmad is copyright its contributors"
             VALUE "OriginalFilename", "MADFilterReloaded.ax"
             VALUE "ProductName", "MADFilter Reloaded"
-            VALUE "ProductVersion", "2.1.0.0"
+            VALUE "ProductVersion", "2.1.1.0"
         END
     END
     BLOCK "VarFileInfo"

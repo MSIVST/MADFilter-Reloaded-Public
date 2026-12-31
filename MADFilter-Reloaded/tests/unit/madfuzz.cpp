@@ -124,6 +124,10 @@ static int fuzz_one(const uint8_t* data, size_t size, bool verbose) {
         }
 
         if (result == -1) {
+            if (dec->format_error) {
+                // Midstream sample-rate/channel change is an expected rejection.
+                break;
+            }
             if (verbose) fprintf(stderr, "  Decoder returned fatal error at offset %zu\n", offset);
             errors++;
             break;
@@ -138,6 +142,54 @@ static int fuzz_one(const uint8_t* data, size_t size, bool verbose) {
             }
         } else {
             offset += consumed;
+        }
+    }
+
+    // Drain any complete buffered tail frame via libmad's zeroed guard bytes.
+    if (errors == 0 && !dec->format_error && size > 0) {
+        for (size_t drain_steps = 0; drain_steps < 64; ++drain_steps) {
+            for (size_t i = 0; i < OUTPUT_CANARY_SAMPLES; ++i) {
+                pcm[OUTPUT_SAMPLES + i] = OUTPUT_CANARY;
+            }
+
+            size_t consumed = 0, written = 0;
+            madfilter::SyncState ss = madfilter::SyncState::LOST;
+            const int result = madfilter::maddec_decode(
+                dec, &empty, 0,
+                pcm, OUTPUT_SAMPLES * sizeof(int16_t),
+                &consumed, &written, &ss);
+
+            if (consumed != 0 ||
+                written > OUTPUT_SAMPLES * sizeof(int16_t) ||
+                written % sizeof(int16_t) != 0) {
+                if (verbose) fprintf(stderr, "ERROR: invalid drain byte counts\n");
+                errors++;
+                break;
+            }
+
+            bool canary_ok = true;
+            for (size_t i = 0; i < OUTPUT_CANARY_SAMPLES; ++i) {
+                if (pcm[OUTPUT_SAMPLES + i] != OUTPUT_CANARY) {
+                    canary_ok = false;
+                    break;
+                }
+            }
+            if (!canary_ok) {
+                if (verbose) fprintf(stderr, "ERROR: output canary corrupted during drain\n");
+                errors++;
+                break;
+            }
+
+            if (result == -1) {
+                if (!dec->format_error) {
+                    if (verbose) fprintf(stderr, "  Decoder returned fatal error during drain\n");
+                    errors++;
+                }
+                break;
+            }
+            if (written == 0) {
+                break;
+            }
         }
     }
 

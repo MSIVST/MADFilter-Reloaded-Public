@@ -12,10 +12,12 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <vector>
 
 #include "filter/maddecode.h"
 
 constexpr size_t MAX_TEST_INPUT_SIZE = 8 * 1024 * 1024;
+constexpr size_t MAX_TEST_PCM_SAMPLES = 64 * 1024 * 1024; // 128 MiB PCM cap
 
 // ── WAV header (44 bytes, PCM) ────────────────────────────────────────
 #pragma pack(push, 1)
@@ -53,23 +55,23 @@ static void wav_header_init(WavHeader* hdr, uint32_t sr, uint16_t ch, uint32_t d
 }
 
 // ── Decode entire file ────────────────────────────────────────────────
-// Returns number of int16_t samples written to `out`.
+// Appends decoded int16_t PCM to `out` and returns total sample count
+// (or SIZE_MAX on error).
 static size_t decode_file(const uint8_t* mp3_data, size_t mp3_size,
-                           int16_t* out, size_t out_capacity,
+                           std::vector<int16_t>* out,
                            madfilter::MadDecoder* decoder,
                            size_t chunk_size,
                            bool verbose)
 {
+    out->clear();
+    int16_t scratch[32 * 1024];
+    constexpr size_t scratch_bytes = sizeof(scratch);
+
     size_t offset    = 0;
     size_t total_pcm = 0;
     int    stuck_count = 0;
 
     while (offset < mp3_size) {
-        if (total_pcm >= out_capacity) {
-            if (verbose) fprintf(stderr, "  Output buffer exhausted\n");
-            return SIZE_MAX;
-        }
-
         size_t chunk = mp3_size - offset;
         if (chunk_size > 0 && chunk > chunk_size) chunk = chunk_size;
 
@@ -80,22 +82,26 @@ static size_t decode_file(const uint8_t* mp3_data, size_t mp3_size,
         int result = madfilter::maddec_decode(
             decoder,
             mp3_data + offset, chunk,
-            out + total_pcm,
-            (out_capacity - total_pcm) * sizeof(int16_t),
+            scratch, scratch_bytes,
             &consumed, &written, &ss);
 
-        const size_t output_bytes_remaining =
-            (out_capacity - total_pcm) * sizeof(int16_t);
         if (consumed > chunk ||
-            written > output_bytes_remaining ||
+            written > scratch_bytes ||
             written % sizeof(int16_t) != 0) {
             if (verbose) fprintf(stderr, "  Decoder returned invalid byte counts\n");
             return SIZE_MAX;
         }
 
         offset += consumed;
-        size_t samples = written / sizeof(int16_t);
-        total_pcm += samples;
+        const size_t samples = written / sizeof(int16_t);
+        if (samples > MAX_TEST_PCM_SAMPLES - total_pcm) {
+            if (verbose) fprintf(stderr, "  Output buffer exhausted\n");
+            return SIZE_MAX;
+        }
+        if (samples > 0) {
+            out->insert(out->end(), scratch, scratch + samples);
+            total_pcm += samples;
+        }
 
         if (result == -1) {
             if (verbose) fprintf(stderr, "  Fatal decoder error at offset %zu\n", offset);
@@ -114,6 +120,35 @@ static size_t decode_file(const uint8_t* mp3_data, size_t mp3_size,
             stuck_count = 0;
         }
     }
+
+    // Drain any final complete frame using libmad's zeroed guard bytes.
+    const uint8_t empty = 0;
+    for (size_t drain = 0; drain < 64 && stuck_count <= 10; ++drain) {
+        size_t consumed = 0;
+        size_t written = 0;
+        madfilter::SyncState ss;
+        const int result = madfilter::maddec_decode(
+            decoder, &empty, 0,
+            scratch, scratch_bytes,
+            &consumed, &written, &ss);
+
+        if (result == -1 || consumed != 0 ||
+            written > scratch_bytes || written % sizeof(int16_t) != 0) {
+            if (verbose) fprintf(stderr, "  Fatal decoder error during EOF drain\n");
+            return SIZE_MAX;
+        }
+        const size_t samples = written / sizeof(int16_t);
+        if (samples == 0) {
+            break;
+        }
+        if (samples > MAX_TEST_PCM_SAMPLES - total_pcm) {
+            if (verbose) fprintf(stderr, "  Output buffer exhausted during EOF drain\n");
+            return SIZE_MAX;
+        }
+        out->insert(out->end(), scratch, scratch + samples);
+        total_pcm += samples;
+    }
+
     return total_pcm;
 }
 
@@ -209,20 +244,12 @@ int main(int argc, char* argv[]) {
         return 4;
     }
 
-    // ── Allocate output buffer ────────────────────────────────────────
-    if (bytes_read > (std::numeric_limits<size_t>::max)() / 24) {
-        delete[] mp3_data;
-        return 5;
-    }
-    const size_t out_cap =
-        bytes_read * 24 / sizeof(int16_t);
-    int16_t* pcm = new (std::nothrow) int16_t[out_cap];
-    if (!pcm) { delete[] mp3_data; return 5; }
+    // ── Prepare output buffer and decoder ─────────────────────────────
+    std::vector<int16_t> pcm;
 
     std::unique_ptr<madfilter::MadDecoder> decoder(
         new (std::nothrow) madfilter::MadDecoder);
     if (!decoder) {
-        delete[] pcm;
         delete[] mp3_data;
         return 5;
     }
@@ -256,13 +283,19 @@ int main(int argc, char* argv[]) {
         size_t baseline_samples = 0;
 
         for (size_t t = 0; t < sizeof(tests)/sizeof(tests[0]); t++) {
+            if (tests[t].start_offset >= bytes_read) {
+                fprintf(stderr, "  SKIP  %-25s (not enough data)\n", tests[t].name);
+                continue;
+            }
+
             madfilter::maddec_init(decoder.get());
 
             const uint8_t* start = mp3_data + tests[t].start_offset;
             size_t remaining = bytes_read - tests[t].start_offset;
 
             // Special: skip first frame
-            if (strcmp(tests[t].name, "Skip 1st frame") == 0) {
+            if (strcmp(tests[t].name, "Skip 1st frame") == 0 &&
+                remaining >= 4) {
                 uint32_t flen = madfilter::mpeg_frame_length(start);
                 if (flen > 0 && flen < remaining) {
                     start += flen;
@@ -270,14 +303,14 @@ int main(int argc, char* argv[]) {
                 }
             }
 
-            if (remaining == 0 || remaining > bytes_read) {
+            if (remaining == 0) {
                 fprintf(stderr, "  SKIP  %-25s (not enough data)\n", tests[t].name);
                 madfilter::maddec_finish(decoder.get());
                 continue;
             }
 
             size_t total_samples = decode_file(
-                start, remaining, pcm, out_cap, decoder.get(),
+                start, remaining, &pcm, decoder.get(),
                 tests[t].chunk_size, false);
 
             const bool decoder_ok = total_samples != SIZE_MAX;
@@ -308,7 +341,6 @@ int main(int argc, char* argv[]) {
         }
 
         fprintf(stderr, "\n  %d passed, %d failed\n", passed, failed);
-        delete[] pcm;
         delete[] mp3_data;
         return failed > 0 ? 1 : 0;
     }
@@ -316,7 +348,6 @@ int main(int argc, char* argv[]) {
     // ── Single decode mode ────────────────────────────────────────────
     if (offset_param >= bytes_read) {
         fprintf(stderr, "Error: offset %zu exceeds file size %ld\n", offset_param, fsize);
-        delete[] pcm;
         delete[] mp3_data;
         return 6;
     }
@@ -332,10 +363,9 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "  Chunk size: %zu bytes\n", frag_size);
     }
     const size_t total_pcm = decode_file(
-        start, remaining, pcm, out_cap, decoder.get(), frag_size, true);
+        start, remaining, &pcm, decoder.get(), frag_size, true);
     if (total_pcm == SIZE_MAX) {
         madfilter::maddec_finish(decoder.get());
-        delete[] pcm;
         delete[] mp3_data;
         return 7;
     }
@@ -360,12 +390,11 @@ int main(int argc, char* argv[]) {
             const bool header_ok =
                 fwrite(&hdr, sizeof(hdr), 1, fout) == 1;
             const bool samples_ok =
-                fwrite(pcm, sizeof(int16_t), total_pcm, fout) == total_pcm;
+                fwrite(pcm.data(), sizeof(int16_t), total_pcm, fout) == total_pcm;
             const bool close_ok = fclose(fout) == 0;
             if (!header_ok || !samples_ok || !close_ok) {
                 fprintf(stderr, "Error: failed writing '%s'\n", out_path);
                 madfilter::maddec_finish(decoder.get());
-                delete[] pcm;
                 delete[] mp3_data;
                 return 8;
             }
@@ -374,14 +403,12 @@ int main(int argc, char* argv[]) {
         } else {
             fprintf(stderr, "Error: cannot create '%s'\n", out_path);
             madfilter::maddec_finish(decoder.get());
-            delete[] pcm;
             delete[] mp3_data;
             return 8;
         }
     }
 
     madfilter::maddec_finish(decoder.get());
-    delete[] pcm;
     delete[] mp3_data;
     return 0;
 }

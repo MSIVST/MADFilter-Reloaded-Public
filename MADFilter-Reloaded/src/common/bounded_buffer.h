@@ -17,9 +17,12 @@ namespace madfilter {
 // Maximum input we'll buffer (1 MiB — per project plan section 9)
 constexpr size_t MAD_INPUT_BUFFER_CAPACITY  = 1024 * 1024;
 // libmad guard zone: at least MAD_BUFFER_GUARD (8) zero bytes after data
-constexpr size_t MAD_BUFFER_GUARD           = 8;
+constexpr size_t MAD_GUARD_BYTES            = 8;
+#ifndef MAD_BUFFER_GUARD
+constexpr size_t MAD_BUFFER_GUARD           = MAD_GUARD_BYTES;
+#endif
 // Total allocation
-constexpr size_t MAD_INPUT_BUFFER_ALLOC     = MAD_INPUT_BUFFER_CAPACITY + MAD_BUFFER_GUARD;
+constexpr size_t MAD_INPUT_BUFFER_ALLOC     = MAD_INPUT_BUFFER_CAPACITY + MAD_GUARD_BYTES;
 
 class BoundedBuffer {
 public:
@@ -42,13 +45,7 @@ public:
     void reset() {
         m_read  = 0;
         m_write = 0;
-        // Ensure guard zone is always zero
-        if (m_buffer) {
-            std::memset(
-                m_buffer + MAD_INPUT_BUFFER_CAPACITY,
-                0,
-                MAD_BUFFER_GUARD);
-        }
+        zero_guard();
     }
 
     // ── How many bytes are available to read? ─────────────────────────
@@ -59,6 +56,7 @@ public:
 
     // ── How many bytes of free space remain? ──────────────────────────
     size_t free_space() const {
+        if (!m_buffer) return 0;
         return MAD_INPUT_BUFFER_CAPACITY - available();
     }
 
@@ -77,6 +75,7 @@ public:
         size_t write_pos = m_write;
         std::memcpy(m_buffer + write_pos, src, to_write);
         m_write += to_write;
+        zero_guard();
         return to_write;
     }
 
@@ -91,12 +90,14 @@ public:
         if (avail == 0) {
             m_read  = 0;
             m_write = 0;
+            zero_guard();
             return;
         }
         if (m_read > 0) {
             std::memmove(m_buffer, m_buffer + m_read, avail);
             m_write = avail;
             m_read  = 0;
+            zero_guard();
         }
     }
 
@@ -128,6 +129,12 @@ public:
     }
 
 private:
+    void zero_guard() {
+        if (m_buffer) {
+            std::memset(m_buffer + m_write, 0, MAD_GUARD_BYTES);
+        }
+    }
+
     uint8_t* m_buffer = nullptr;  // allocation of MAD_INPUT_BUFFER_ALLOC bytes
     size_t   m_read   = 0;
     size_t   m_write  = 0;

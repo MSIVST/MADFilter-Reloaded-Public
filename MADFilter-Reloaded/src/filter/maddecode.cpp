@@ -164,17 +164,25 @@ size_t mpeg_find_frame(const uint8_t* data, size_t len) {
     size_t scan_end = len;
     if (scan_end > MAX_SYNC_SCAN_BYTES) scan_end = MAX_SYNC_SCAN_BYTES;
 
+    size_t tentative = SIZE_MAX;
+    bool has_incomplete = false;
+
     for (size_t i = 0; i <= scan_end - 4; i++) {
         if (data[i] != 0xFF) continue;
 
         uint32_t frame_len = mpeg_frame_length(&data[i]);
         if (frame_len == 0) continue;
 
-        // The complete first frame must fit in the buffer.
-        if (frame_len > len - i) continue;
+        // An incomplete earlier candidate may be the real opening frame once
+        // more bytes arrive; do not let a shorter tentative match inside its
+        // payload preempt it and discard its prefix.
+        if (frame_len > len - i) {
+            has_incomplete = true;
+            continue;
+        }
 
         // Validate that a second compatible frame follows.  This reduces
-        // false positives significantly.
+        // false positives significantly and always beats tentative matches.
         const size_t next_pos = i + frame_len;
         if (len - next_pos >= 4) {
             if (data[next_pos] == 0xFF &&
@@ -188,15 +196,15 @@ size_t mpeg_find_frame(const uint8_t* data, size_t len) {
         }
 
         // If there are not enough bytes left to validate a second header,
-        // accept the first frame tentatively when it ends within the
-        // buffer.  A zero-length drain or the next input chunk will
-        // confirm it normally.
-        if (next_pos <= len) {
-            return i;
+        // remember the first tentative candidate only when no earlier
+        // incomplete candidate is pending.  A confirmed match later in the
+        // buffer still takes precedence.
+        if (!has_incomplete && tentative == SIZE_MAX && next_pos <= len) {
+            tentative = i;
         }
     }
 
-    return SIZE_MAX;
+    return tentative;
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -204,11 +212,14 @@ size_t mpeg_find_frame(const uint8_t* data, size_t len) {
 // ═══════════════════════════════════════════════════════════════════════
 
 static inline int16_t mad_fixed_to_s16(mad_fixed_t sample) {
-    sample += (1L << (MAD_F_FRACBITS - 16));
-    if (sample >= MAD_F_ONE)
-        sample = MAD_F_ONE - 1;
-    else if (sample < -MAD_F_ONE)
-        sample = -MAD_F_ONE;
+    constexpr mad_fixed_t kRound = (1L << (MAD_F_FRACBITS - 16));
+    // Clip before rounding to avoid signed 32-bit overflow on samples near
+    // INT32_MAX, which would otherwise wrap negative and clip to -32768.
+    if (sample >= MAD_F_ONE - kRound)
+        return 32767;
+    if (sample < -MAD_F_ONE)
+        return -32768;
+    sample += kRound;
     return static_cast<int16_t>(sample >> (MAD_F_FRACBITS + 1 - 16));
 }
 
@@ -302,6 +313,12 @@ void maddec_soft_reset(MadDecoder* d) {
     // We compact the internal buffer and restart frame search.
     mad_frame_mute(&d->frame);
     mad_synth_mute(&d->synth);
+    // Drop stale Layer III bit-reservoir and parser state from before the
+    // sync loss so the first post-resync frame cannot read corrupt history.
+    d->stream.md_len       = 0;
+    d->stream.freerate     = 0;
+    d->stream.skiplen      = 0;
+    d->stream.sync         = 0;
     d->sync_state          = SyncState::LOST;
     d->preroll_remaining   = 0;
     d->preroll_frames_decoded = 0;
@@ -567,7 +584,9 @@ static int maddec_decode_internal(MadDecoder* d,
             size_t keep = d->ibuf_len > 3 ? d->ibuf_len - 3 : 0;
             for (size_t i = 0; i + 4 <= d->ibuf_len; ++i) {
                 const size_t length = mpeg_frame_length(d->ibuf + i);
-                if (length != 0 && length > d->ibuf_len - i) {
+                if (length != 0 &&
+                    (length > d->ibuf_len - i ||
+                     d->ibuf_len - i - length < 4)) {
                     keep = i;
                     break;
                 }
@@ -815,18 +834,6 @@ int maddec_decode(MadDecoder* d,
 {
     return maddec_decode_internal(
         d, in, in_len, in_len == 0, out, out_capacity,
-        in_consumed, out_written, sync_state, max_frames);
-}
-
-int maddec_decode_buffered(MadDecoder* d,
-                           int16_t* out, size_t out_capacity,
-                           size_t* in_consumed,
-                           size_t* out_written,
-                           SyncState* sync_state,
-                           size_t max_frames)
-{
-    return maddec_decode_internal(
-        d, nullptr, 0, false, out, out_capacity,
         in_consumed, out_written, sync_state, max_frames);
 }
 

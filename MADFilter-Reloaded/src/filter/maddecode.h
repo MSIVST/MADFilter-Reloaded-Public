@@ -156,14 +156,4 @@ int maddec_decode(MadDecoder* d,
                   SyncState*      sync_state,
                   size_t          max_frames = SIZE_MAX);
 
-// Decode already-buffered input without appending new bytes and without
-// signalling end-of-stream.  Used to deliver multiple PCM samples from one
-// upstream input sample.
-int maddec_decode_buffered(MadDecoder* d,
-                           int16_t* out, size_t out_capacity,
-                           size_t* in_consumed,
-                           size_t* out_written,
-                           SyncState* sync_state,
-                           size_t max_frames = SIZE_MAX);
-
 } // namespace madfilter

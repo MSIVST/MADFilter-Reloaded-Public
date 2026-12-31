@@ -7,9 +7,10 @@ MADFilter Reloaded converts MP3 and other MPEG audio into sound that compatible
 Windows applications can play. It is a DirectShow filter: an audio component
 that a game can select as part of its playback system.
 
-**Release:** 2.1.0 (final release). One x86 build targets Windows XP through
-Windows 11. Scoped automated and game checks passed on Windows 11; older
-Windows runtime verification remains pending. Licensed under GPL v2.
+**Release:** 2.1.1 (final patch release). One x86 build targets Windows XP
+through Windows 11. Expanded automated checks and a scoped Fallout 3 GOTY
+session completed on Windows 11; fresh New Vegas/Oblivion retests and older
+Windows runtime verification remain pending. Licensed under GPL v2.
 
 [Usage guide](HOW_TO_USE.md) · [Release notes](RELEASE_NOTES.md) ·
 [Technical reference](Technicals.md) · [Changelog](CHANGELOG.md)
@@ -72,14 +73,21 @@ and the tested Steam New Vegas direct-launch setup.
   including those running on 64-bit Windows.
 - **One release build:** the same x86 filter and helper target Windows XP
   through Windows 11. There are no separate XP and modern downloads.
-- **Current automated checks:** the freshly rebuilt release passed all four
-  test suites on Windows 11. Batch command handling passed 16 isolated checks.
-- **Current game checks:** the exact unified release completed Fallout 3
-  (about 54 minutes) and New Vegas (about 12 minutes) sessions on Windows 11.
-  Both received positive feedback, returned success, and passed cleanup checks.
+- **Current automated checks:** the freshly rebuilt 2.1.1 release passed all
+  four CTest suites (including expanded decoder, filter, and helper
+  regressions), 18 sample-rate/channel fixtures (198 offset/chunk cases),
+  200 fuzz corpus cases, and 16 isolated batch checks on Windows 11.
+- **Game checks:** a 2.1.1 Steam Fallout 3 GOTY (`1.7.0.4`) play session
+  (~10m39s) completed on Windows 11 with positive feedback, zero matching crash
+  events, and verified cleanup; a follow-up 32-bit PowerShell verification run
+  (~45s) confirmed `MADFilterReloaded.ax` loaded in-process (exact SHA-256),
+  exit 0, zero crash events, and dual-view cleanup. Earlier 2.1.0 unified
+  binaries completed Fallout 3 (~54 minutes) and New Vegas (~12 minutes)
+  sessions with observed filter loading, exit 0, and verified cleanup. Fresh
+  2.1.1 New Vegas and Oblivion sessions have not yet been run.
 - **Qualification limits:** one computer and the recorded checks only. An initial
-  New Vegas startup failed before the filter loaded; its retry passed. Other
-  Windows versions remain unverified. XP-through-11 is the target range.
+  2.1.0 New Vegas startup failed before the filter loaded; its retry passed.
+  Other Windows versions remain unverified. XP-through-11 is the target range.
 
 On Windows XP, run installation/removal from an Administrator account or use
 **Run as** with administrator credentials. The batch workflow needs no PowerShell.
@@ -101,7 +109,7 @@ The Windows package is self-contained: libmad and the C/C++ runtime are statical
 linked. Players do not need either source download or a separate libmad DLL.
 
 To build from source, download both the project source and
-`MADFilter-Reloaded-2.1.0-dependency-source.zip` from the release. Extract
+`MADFilter-Reloaded-2.1.1-dependency-source.zip` from the release. Extract
 the dependency ZIP beside `MADFilter-Reloaded/`, creating a sibling `libmad/`, and
 follow the [build instructions](Technicals.md#build-from-source).
 

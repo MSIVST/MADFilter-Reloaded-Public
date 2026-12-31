@@ -121,6 +121,28 @@ static void SetPcmWaveFormat(WAVEFORMATEX* wfx, DWORD rate, WORD channels) {
     wfx->cbSize          = 0;
 }
 
+static bool EqualsAsciiCaseInsensitive(LPCWSTR left, LPCWSTR right) {
+    if (!left || !right) {
+        return false;
+    }
+
+    while (*left != L'\0' && *right != L'\0') {
+        wchar_t left_char = *left++;
+        wchar_t right_char = *right++;
+        if (left_char >= L'A' && left_char <= L'Z') {
+            left_char += L'a' - L'A';
+        }
+        if (right_char >= L'A' && right_char <= L'Z') {
+            right_char += L'a' - L'A';
+        }
+        if (left_char != right_char) {
+            return false;
+        }
+    }
+
+    return *left == *right;
+}
+
 static bool IsBethesdaBsaAudioHost() {
     WCHAR path[MAX_PATH] = {};
     const DWORD length = GetModuleFileNameW(
@@ -129,11 +151,15 @@ static bool IsBethesdaBsaAudioHost() {
         return false;
     }
 
-    const WCHAR* name = wcsrchr(path, L'\\');
-    name = name ? name + 1 : path;
-    return lstrcmpiW(name, L"Fallout3.exe") == 0 ||
-           lstrcmpiW(name, L"FalloutNV.exe") == 0 ||
-           lstrcmpiW(name, L"Oblivion.exe") == 0;
+    const WCHAR* backslash = wcsrchr(path, L'\\');
+    const WCHAR* slash = wcsrchr(path, L'/');
+    const WCHAR* sep = (backslash && slash)
+        ? (backslash > slash ? backslash : slash)
+        : (backslash ? backslash : slash);
+    const WCHAR* name = sep ? sep + 1 : path;
+    return EqualsAsciiCaseInsensitive(name, L"Fallout3.exe") ||
+           EqualsAsciiCaseInsensitive(name, L"FalloutNV.exe") ||
+           EqualsAsciiCaseInsensitive(name, L"Oblivion.exe");
 }
 
 // ── Registration data ─────────────────────────────────────────────────
@@ -204,28 +230,6 @@ static HRESULT RegisterServerWithMerit(DWORD merit) {
     const HRESULT result = AMovieDllRegisterServer2(TRUE);
     sudMADFilterReloaded.dwMerit = previous_merit;
     return result;
-}
-
-static bool EqualsAsciiCaseInsensitive(LPCWSTR left, LPCWSTR right) {
-    if (!left || !right) {
-        return false;
-    }
-
-    while (*left != L'\0' && *right != L'\0') {
-        wchar_t left_char = *left++;
-        wchar_t right_char = *right++;
-        if (left_char >= L'A' && left_char <= L'Z') {
-            left_char += L'a' - L'A';
-        }
-        if (right_char >= L'A' && right_char <= L'Z') {
-            right_char += L'a' - L'A';
-        }
-        if (left_char != right_char) {
-            return false;
-        }
-    }
-
-    return *left == *right;
 }
 
 STDAPI DllRegisterServer() {
@@ -352,14 +356,28 @@ void CMADFilterReloaded::ClearInputCarry() {
     m_input_carry_len = 0;
 }
 
+bool CMADFilterReloaded::IsSegmentContinuation() const {
+    if (!m_bsaudio_mode || m_force_reset ||
+        !m_stream_time_base_valid || !m_have_last_segment_start) {
+        return false;
+    }
+    if (m_segment_start < m_last_segment_start) {
+        return false;
+    }
+    const uint64_t delta =
+        static_cast<uint64_t>(m_segment_start) -
+        static_cast<uint64_t>(m_last_segment_start);
+    return delta <= static_cast<uint64_t>(MAX_BSAUDIO_CONTINUATION);
+}
+
 void CMADFilterReloaded::ResetDiagnosticBaseline() {
-    m_last_sync_state = madfilter::SyncState::LOST;
-    m_last_decode_errors = 0;
-    m_last_concealed_frames = 0;
-    m_last_discarded_frames = 0;
-    m_last_sample_rate = 0;
-    m_last_channels = 0;
-    m_last_scan_exhausted = false;
+    m_last_sync_state = m_decoder.sync_state;
+    m_last_decode_errors = m_decoder.total_decode_errors;
+    m_last_concealed_frames = m_decoder.total_concealed_frames;
+    m_last_discarded_frames = m_decoder.total_frames_discarded;
+    m_last_sample_rate = m_decoder.sample_rate;
+    m_last_channels = m_decoder.channels;
+    m_last_scan_exhausted = m_decoder.scan_exhausted;
     m_last_carry_len = m_input_carry_len;
 }
 
@@ -478,8 +496,11 @@ void CMADFilterReloaded::DumpDiagnostics(const char* reason) const {
         static_cast<unsigned long long>(m_nonmedia_samples), input_hex);
     write_line(line);
 
-    for (size_t i = 0; i < m_diag.size(); ++i) {
-        const madfilter::DiagEvent& event = m_diag.at(i);
+    madfilter::DiagEvent events[madfilter::DiagRing::CAPACITY];
+    const size_t event_count =
+        m_diag.snapshot(events, madfilter::DiagRing::CAPACITY);
+    for (size_t i = 0; i < event_count; ++i) {
+        const madfilter::DiagEvent& event = events[i];
         std::snprintf(
             line, sizeof(line), "[%lu] %s a=%lu b=%lu",
             static_cast<unsigned long>(event.tick),
@@ -584,15 +605,17 @@ HRESULT CMADFilterReloaded::DecodeInput(
     *consumed = 0;
     *written  = 0;
 
-    constexpr size_t kMaxFrameBytes =
-        madfilter::MAX_PCM_S16_PER_FRAME * sizeof(int16_t);
     const uint64_t start_frames = m_decoder.total_frames_decoded;
     size_t total_consumed = 0;
     size_t total_written  = 0;
 
     while (total_consumed < length && total_written < out_capacity) {
         const size_t available = out_capacity - total_written;
-        if (available < kMaxFrameBytes) {
+        const size_t min_frame_bytes =
+            (m_decoder.channels == 1)
+                ? (madfilter::MAX_PCM_S16_PER_FRAME / 2) * sizeof(int16_t)
+                : madfilter::MAX_PCM_S16_PER_FRAME * sizeof(int16_t);
+        if (available < min_frame_bytes) {
             break;
         }
 
@@ -682,35 +705,6 @@ void CMADFilterReloaded::UpdateSourcePolicy() {
     }
 }
 
-HRESULT CMADFilterReloaded::DecodeExtraOutput(
-    BYTE* out, size_t out_capacity,
-    size_t* written,
-    madfilter::SyncState* sync_state, size_t max_frames)
-{
-    *written = 0;
-    if (m_input_carry_len > 0) {
-        return DrainInputCarry(
-            out, out_capacity, written, sync_state, max_frames);
-    }
-
-    if (m_decoder.ibuf_len == 0) {
-        return S_OK;
-    }
-
-    size_t consumed = 0;
-    const int result = madfilter::maddec_decode_buffered(
-        &m_decoder,
-        reinterpret_cast<int16_t*>(out),
-        out_capacity,
-        &consumed,
-        written,
-        sync_state, max_frames);
-    if (result == -1 || consumed != 0) {
-        return E_FAIL;
-    }
-    return S_OK;
-}
-
 HRESULT CMADFilterReloaded::Receive(IMediaSample* pIn) {
     CheckPointer(pIn, E_POINTER);
     ++m_received_samples;
@@ -734,23 +728,21 @@ HRESULT CMADFilterReloaded::Receive(IMediaSample* pIn) {
     if (FAILED(hr)) {
         m_diag.record(madfilter::DIAG_RECEIVE_ERROR, static_cast<uint32_t>(hr));
     }
-    if (FAILED(hr) || !m_pOutput->IsConnected()) {
+    if (hr != S_OK || !m_pOutput->IsConnected()) {
         return hr;
     }
 
-    // BSAudio feeds large read-ahead chunks.  Drain only a real compressed
-    // carry here; short voice clips keep the baseline one-output-per-input
-    // behavior.
+    // BSAudio and large splitters can feed large read-ahead chunks.  Drain
+    // only a real compressed carry here, bounded per output sample and per
+    // Receive(); short voice clips keep baseline one-output-per-input behavior.
     const uint64_t start_frames = m_decoder.total_frames_decoded;
     for (size_t i = 0; i < MAX_EXTRA_OUTPUTS_PER_RECEIVE; ++i) {
-        // Only drain a real compressed carry.  Short voice clips and
-        // ordinary samples keep the baseline one-output-per-input
-        // behavior, which avoids over-delivering into BSAudio graphs.
         if (m_input_carry_len == 0) {
             break;
         }
-        if (m_decoder.total_frames_decoded - start_frames >=
-            MAX_EXTRA_DECODE_FRAMES) {
+        const uint64_t extra_decoded =
+            m_decoder.total_frames_decoded - start_frames;
+        if (extra_decoded >= MAX_EXTRA_DECODE_FRAMES) {
             break;
         }
 
@@ -764,16 +756,21 @@ HRESULT CMADFilterReloaded::Receive(IMediaSample* pIn) {
         hr = out->GetPointer(&data);
         if (FAILED(hr) || !data || out->GetSize() < MIN_OUTPUT_SIZE) {
             out->Release();
-            break;
+            return FAILED(hr) ? hr : VFW_E_BUFFER_OVERFLOW;
         }
+
+        const uint64_t remaining_budget =
+            MAX_EXTRA_DECODE_FRAMES - extra_decoded;
+        const size_t sample_frame_budget =
+            (remaining_budget < MAX_DECODE_FRAMES_PER_TRANSFORM)
+                ? static_cast<size_t>(remaining_budget)
+                : MAX_DECODE_FRAMES_PER_TRANSFORM;
 
         size_t written = 0;
         madfilter::SyncState sync_state = m_decoder.sync_state;
-        hr = DecodeExtraOutput(
+        hr = DrainInputCarry(
             data, static_cast<size_t>(out->GetSize()),
-            &written, &sync_state,
-            static_cast<size_t>(MAX_EXTRA_DECODE_FRAMES -
-                (m_decoder.total_frames_decoded - start_frames)));
+            &written, &sync_state, sample_frame_budget);
         if (FAILED(hr)) {
             out->Release();
             return hr;
@@ -803,12 +800,13 @@ HRESULT CMADFilterReloaded::Receive(IMediaSample* pIn) {
         }
 
         out->SetMediaTime(nullptr, nullptr);
-        out->SetSyncPoint(FALSE);
+        out->SetSyncPoint(TRUE);
         out->SetPreroll(FALSE);
-        out->SetDiscontinuity(FALSE);
+        out->SetDiscontinuity(m_discontinuity_pending ? TRUE : FALSE);
+        m_discontinuity_pending = false;
         hr = m_pOutput->Deliver(out);
         out->Release();
-        if (FAILED(hr)) {
+        if (hr != S_OK) {
             return hr;
         }
     }
@@ -860,6 +858,21 @@ HRESULT CMADFilterReloaded::SetMediaType(
     }
 
     return hr;
+}
+
+HRESULT CMADFilterReloaded::BreakConnect(PIN_DIRECTION direction) {
+    if (direction == PINDIR_INPUT) {
+        m_input_format_valid = false;
+        std::memset(&m_input_format, 0, sizeof(m_input_format));
+        if (!m_pOutput || !m_pOutput->IsConnected()) {
+            m_output_format_set = false;
+            std::memset(&m_output_format, 0, sizeof(m_output_format));
+        }
+    } else if (direction == PINDIR_OUTPUT) {
+        m_output_format_set = false;
+        std::memset(&m_output_format, 0, sizeof(m_output_format));
+    }
+    return CTransformFilter::BreakConnect(direction);
 }
 
 HRESULT CMADFilterReloaded::SetOutputTimestamp(
@@ -1055,11 +1068,12 @@ HRESULT CMADFilterReloaded::DecideBufferSize(IMemAllocator* pAlloc,
     // decoded frame.  Larger downstream proposals are preserved because
     // they reduce the number of partial samples; smaller ones are raised
     // to the one-frame floor.
+    static_assert(
+        OUTPUT_BUFFER_FLOOR >= MIN_OUTPUT_SIZE,
+        "Output buffer floor must fit at least one decoded frame");
+
     LONG outputSize =
         pProps->cbBuffer > 0 ? pProps->cbBuffer : DEFAULT_INPUT_SIZE;
-    if (outputSize < MIN_OUTPUT_SIZE) {
-        outputSize = MIN_OUTPUT_SIZE;
-    }
     if (outputSize < OUTPUT_BUFFER_FLOOR) {
         outputSize = OUTPUT_BUFFER_FLOOR;
     }
@@ -1067,10 +1081,16 @@ HRESULT CMADFilterReloaded::DecideBufferSize(IMemAllocator* pAlloc,
         outputSize = MAX_OUTPUT_SIZE;
     }
 
-    pProps->cBuffers = 1;           // One output buffer (transform filter)
+    if (pProps->cBuffers < 1) {
+        pProps->cBuffers = 1;
+    }
     pProps->cbBuffer = outputSize;
-    pProps->cbAlign  = 1;
-    pProps->cbPrefix = 0;
+    if (pProps->cbAlign < 1) {
+        pProps->cbAlign = 1;
+    }
+    if (pProps->cbPrefix < 0) {
+        pProps->cbPrefix = 0;
+    }
 
     // Get allocator requirements
     ALLOCATOR_PROPERTIES actual;
@@ -1079,7 +1099,7 @@ HRESULT CMADFilterReloaded::DecideBufferSize(IMemAllocator* pAlloc,
 
     // A smaller-than-one-frame output buffer cannot make progress without
     // dropping PCM, so reject it explicitly.
-    if (actual.cbBuffer < MIN_OUTPUT_SIZE) {
+    if (actual.cbBuffer < MIN_OUTPUT_SIZE || actual.cBuffers < 1) {
         return E_FAIL;
     }
 
@@ -1114,18 +1134,12 @@ HRESULT CMADFilterReloaded::Transform(IMediaSample* pIn, IMediaSample* pOut) {
     const bool have_input_time = SUCCEEDED(input_time_result);
     const bool input_discontinuity = pIn->IsDiscontinuity() == S_OK;
 
-    if (m_segment_pending) {
-        bool continuation = false;
-        if (m_bsaudio_mode && !m_force_reset &&
-            m_stream_time_base_valid &&
-            m_have_last_segment_start) {
-            const REFERENCE_TIME delta =
-                m_segment_start - m_last_segment_start;
-            continuation = delta >= 0 && delta <= MAX_BSAUDIO_CONTINUATION;
-        }
+    if (m_segment_pending || m_force_reset) {
+        const bool had_segment = m_segment_pending;
+        const bool continuation = had_segment && IsSegmentContinuation();
         m_force_reset = false;
 
-        if (have_input_time) {
+        if (had_segment && have_input_time) {
             m_diag.record(
                 madfilter::DIAG_INPUT_TIMESTAMP,
                 static_cast<uint32_t>(input_start / 10000),
@@ -1140,7 +1154,7 @@ HRESULT CMADFilterReloaded::Transform(IMediaSample* pIn, IMediaSample* pOut) {
             m_diag.record(madfilter::DIAG_CONTINUATION);
             m_discontinuity_pending = false;
         } else {
-            // Initial segment, real seek, or station change.
+            // Initial segment, real seek, Stop() restart, or station change.
             m_diag.record(madfilter::DIAG_SEGMENT_RESET);
             madfilter::maddec_reset(&m_decoder);
             ClearInputCarry();
@@ -1153,8 +1167,10 @@ HRESULT CMADFilterReloaded::Transform(IMediaSample* pIn, IMediaSample* pOut) {
             m_discontinuity_pending = true;
         }
 
-        m_last_segment_start = m_segment_start;
-        m_have_last_segment_start = true;
+        if (had_segment) {
+            m_last_segment_start = m_segment_start;
+            m_have_last_segment_start = true;
+        }
         m_segment_pending = false;
         // Segment logging is deferred to Stop/destructor: radio can call
         // NewSegment every few milliseconds.
@@ -1172,6 +1188,7 @@ HRESULT CMADFilterReloaded::Transform(IMediaSample* pIn, IMediaSample* pOut) {
             madfilter::maddec_reset(&m_decoder);
             ClearInputCarry();
             ResetDiagnosticBaseline();
+            m_format_mismatch_reported = false;
             if (have_input_time && input_start >= 0) {
                 m_stream_time_base = input_start;
                 m_stream_time_base_valid = true;
@@ -1356,19 +1373,32 @@ HRESULT CMADFilterReloaded::ValidateOutputFormat() {
 
 STDMETHODIMP CMADFilterReloaded::Stop() {
     const HRESULT hr = CTransformFilter::Stop();
-    m_force_reset = true;
-    DumpDiagnostics("stop");
+    {
+        CAutoLock filter_lock(&m_csFilter);
+        CAutoLock receive_lock(&m_csReceive);
+        DumpDiagnostics("stop");
+        madfilter::maddec_reset(&m_decoder);
+        ClearInputCarry();
+        ResetDiagnosticBaseline();
+        m_format_mismatch_reported = false;
+        m_stream_time_base = 0;
+        m_stream_time_base_valid = false;
+        m_have_last_segment_start = false;
+        m_segment_pending = false;
+        m_force_reset = false;
+        m_discontinuity_pending = true;
+    }
     return hr;
 }
 
 // ── BeginFlush ────────────────────────────────────────────────────────
 
 HRESULT CMADFilterReloaded::BeginFlush() {
+    // BeginFlush runs asynchronously on an application thread while Receive
+    // may still be executing on the streaming thread.  Only touch the
+    // internally synchronized diagnostic ring here; streaming state updates
+    // happen in EndFlush/NewSegment once Receive has drained.
     m_diag.record(madfilter::DIAG_FLUSH_BEGIN);
-    // Do not reset the decoder here.  BeginFlush is not synchronized with
-    // Receive, and Fallout 3 flushes between contiguous radio chunks.  The
-    // decision to reset is made in NewSegment after comparing timestamps.
-    m_discontinuity_pending = true;
     if (m_pOutput && m_pOutput->IsConnected()) {
         return CTransformFilter::BeginFlush();
     }
@@ -1379,7 +1409,20 @@ HRESULT CMADFilterReloaded::BeginFlush() {
 
 HRESULT CMADFilterReloaded::EndFlush() {
     m_diag.record(madfilter::DIAG_FLUSH_END);
-    // Decoder reset (if needed) is deferred to NewSegment.
+    {
+        CAutoLock receive_lock(&m_csReceive);
+        m_discontinuity_pending = true;
+        if (!m_bsaudio_mode) {
+            // Generic DirectShow sources expect flush to discard queued
+            // compressed data immediately.  BSAudio defers the decision to
+            // NewSegment so contiguous radio chunks keep their reservoir.
+            madfilter::maddec_reset(&m_decoder);
+            ClearInputCarry();
+            ResetDiagnosticBaseline();
+            m_format_mismatch_reported = false;
+            m_stream_time_base_valid = false;
+        }
+    }
     if (m_pOutput && m_pOutput->IsConnected()) {
         return CTransformFilter::EndFlush();
     }
@@ -1410,6 +1453,18 @@ HRESULT CMADFilterReloaded::NewSegment(REFERENCE_TIME tStart,
 // ── EndOfStream ───────────────────────────────────────────────────────
 
 HRESULT CMADFilterReloaded::EndOfStream() {
+    if (m_force_reset || (m_segment_pending && !IsSegmentContinuation())) {
+        // A pending reset/seek followed directly by EOS has no new samples;
+        // drop pre-seek/pre-stop buffered data instead of delivering it.
+        madfilter::maddec_reset(&m_decoder);
+        ClearInputCarry();
+        ResetDiagnosticBaseline();
+        m_format_mismatch_reported = false;
+        m_segment_pending = false;
+        m_force_reset = false;
+        m_discontinuity_pending = true;
+    }
+
     if (m_pOutput && m_pOutput->IsConnected()) {
         const uint8_t empty = 0;
 
@@ -1484,6 +1539,15 @@ HRESULT CMADFilterReloaded::EndOfStream() {
                 hr = SetOutputTimestamp(output_sample, written);
                 if (SUCCEEDED(hr)) {
                     m_total_pcm_bytes += written;
+                    REFERENCE_TIME out_start = 0;
+                    REFERENCE_TIME out_end = 0;
+                    if (output_sample->GetTime(&out_start, &out_end) == S_OK) {
+                        if (!m_have_output_time) {
+                            m_first_output_time = out_start;
+                            m_have_output_time = true;
+                        }
+                        m_last_output_time = out_end;
+                    }
                 }
             }
             if (SUCCEEDED(hr)) {
@@ -1499,6 +1563,9 @@ HRESULT CMADFilterReloaded::EndOfStream() {
             output_sample->Release();
             if (FAILED(hr)) {
                 return hr;
+            }
+            if (hr != S_OK) {
+                break;
             }
         }
     }

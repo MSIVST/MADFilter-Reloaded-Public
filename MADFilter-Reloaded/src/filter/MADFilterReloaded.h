@@ -25,7 +25,7 @@ public:
 
     // ── Diagnostics (test and debugger access) ────────────────────────
     size_t DiagnosticCount() const { return m_diag.size(); }
-    const madfilter::DiagEvent& DiagnosticAt(size_t index) const {
+    madfilter::DiagEvent DiagnosticAt(size_t index) const {
         return m_diag.at(index);
     }
 
@@ -36,6 +36,7 @@ public:
     HRESULT GetMediaType(int iPos, CMediaType* pmt) override;
     HRESULT SetMediaType(PIN_DIRECTION direction,
                          const CMediaType* pmt) override;
+    HRESULT BreakConnect(PIN_DIRECTION direction) override;
     HRESULT DecideBufferSize(IMemAllocator* pAlloc,
                              ALLOCATOR_PROPERTIES* pProps) override;
     HRESULT Transform(IMediaSample* pIn, IMediaSample* pOut) override;
@@ -74,14 +75,11 @@ private:
                             size_t max_frames);
 
     void ClearInputCarry();
+    bool IsSegmentContinuation() const;
     void ResetDiagnosticBaseline();
     void UpdateDiagnostics(madfilter::SyncState sync_state);
     void DumpDiagnostics(const char* reason) const;
     void UpdateSourcePolicy();
-    HRESULT DecodeExtraOutput(BYTE* out, size_t out_capacity,
-                              size_t* written,
-                              madfilter::SyncState* sync_state,
-                              size_t max_frames);
 
     // ── Decoder state ─────────────────────────────────────────────────
     madfilter::MadDecoder  m_decoder;
@@ -121,7 +119,8 @@ private:
     // ── Bounded compressed-input carry (no drops in Transform) ───────
     static constexpr size_t MAX_DECODE_FRAMES_PER_TRANSFORM = 64;
     static constexpr size_t MAX_EXTRA_OUTPUTS_PER_RECEIVE = 32;
-    static constexpr uint64_t MAX_EXTRA_DECODE_FRAMES = 64;
+    static constexpr uint64_t MAX_EXTRA_DECODE_FRAMES =
+        MAX_EXTRA_OUTPUTS_PER_RECEIVE * MAX_DECODE_FRAMES_PER_TRANSFORM;
     static constexpr size_t INPUT_CARRY_CAPACITY = 256 * 1024;
     uint8_t                m_input_carry[INPUT_CARRY_CAPACITY];
     size_t                 m_input_carry_len;

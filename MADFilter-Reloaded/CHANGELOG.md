@@ -1,5 +1,37 @@
 # Changes in MADFilter Reloaded
 
+## 2.1.1 - patch release, 2026-12-31
+
+- Prevent shorter tentative false-positive sync headers inside an opening frame
+  payload from discarding the real opening frame across chunk boundaries, and
+  prefer confirmed two-frame matches over earlier tentative matches.
+- Fix signed 32-bit overflow and inverted clipping in fixed-to-PCM sample
+  conversion (`mad_fixed_to_s16`) and clear stale Layer III bit-reservoir
+  metadata (`stream.md_len`, `freerate`, `skiplen`) during `maddec_soft_reset`.
+- Allow `Receive()` carry draining up to 32 bounded 64-frame outputs per call
+  (preventing `VFW_E_BUFFER_OVERFLOW` on valid low-bitrate or large-chunk
+  streams while preserving one-output-per-input behavior for short voice clips).
+- Propagate downstream `S_FALSE` in `Receive()` and `EndOfStream()`, carry
+  pending discontinuity flags onto extra outputs, synchronize `DiagRing` with a
+  leaf lock so async `BeginFlush()` is race-free, and reset stale buffered
+  state on `Stop()`, generic `EndFlush()`, and seek-to-EOF `EndOfStream()`.
+- Sync diagnostic baselines to cumulative decoder totals after resets, use
+  locale-independent ASCII host matching (fixing `OBLIVION.EXE` under Turkish
+  locales), preserve larger downstream allocator requirements in
+  `DecideBufferSize()`, and clear stale formats in `BreakConnect()`.
+- Improve `MADFilterRegister.exe`: safe NUL-terminated/type-checked registry
+  reads, real WOW64 64-bit fallback, `File:` and `Merit:` reporting in
+  `/status`, forward-slash/relative-path handling and `Ctrl+C` cleanup in
+  `/launch`, safe code-page wide output, case-insensitive CLI switches, accurate
+  missing-DLL `/unregister` reporting, and updated `v2.1.1` version banner.
+- Fix `BoundedBuffer` null-allocation `free_space()` and post-write guard
+  zeroing, update `madfuzz` to treat expected format-change rejections cleanly
+  and drain EOF, fix `maddec_test` dynamic PCM sizing/EOF drain/bounds checks,
+  and fix `libmad/include/mad.h.in` so generated `mad.h` reports `0.16.4`.
+- Align `THIRD_PARTY_NOTICES.md` with the public split-archive distribution
+  wording and record the 2026-12-31 scoped Windows 11 Steam Fallout 3 GOTY
+  (`1.7.0.4`) play session and 32-bit in-process module load verification.
+
 ## 2.1.0 - final release, 2026-10-29
 
 - Promote rc.2 to the final release with the exact tested filter, helper,

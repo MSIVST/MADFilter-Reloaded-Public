@@ -12,11 +12,15 @@ test or an interrupted session.
 
 ## 2. Understand the testing limits
 
-The single XP-through-11 release build passed automated checks on Windows 11.
-The same packaged binaries also completed Fallout 3 and New Vegas checks with
-positive feedback and verified cleanup. Testing does not guarantee that all defects have been
-found. There has been no independent security audit, and older Windows versions
-have not been confirmed to work.
+The single XP-through-11 2.1.1 release build passed expanded automated checks
+and completed a scoped Steam Fallout 3 GOTY play session (~10m39s) plus a
+follow-up 32-bit WOW64 verification run (~45s) on Windows 11 confirming
+in-process `MADFilterReloaded.ax` loading, exit 0, zero matching crash events,
+and verified cleanup. Earlier 2.1.0 binaries completed scoped Fallout 3 and New
+Vegas checks with observed filter loading; fresh 2.1.1 New Vegas and Oblivion
+retests have not yet been run. Testing does not guarantee that all defects have
+been found. There has been no independent security audit, and older Windows
+versions have not been confirmed to work.
 
 Build protections, test coverage, and remaining technical limits are recorded
 in [Technicals.md](Technicals.md#security-and-validation).
